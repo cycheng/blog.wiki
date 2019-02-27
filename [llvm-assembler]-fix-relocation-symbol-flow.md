@@ -22,6 +22,10 @@ Code flow, use PowerPC as our target example:
 
 ```c++
 bool AsmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
+  // Create the initial section, if requested.
+  if (!NoInitialTextSection)
+    Out.InitSections(false);
+
   ...
   // While we have input, parse each statement.
   while (Lexer.isNot(AsmToken::Eof)) {
@@ -126,9 +130,86 @@ void PPCMCCodeEmitter::encodeInstruction(
 ```c++
 void MCAsmStreamer::FinishImpl() {
   ... generating dwarf info
+}
 ```
 
 * If we are ELF-Streamer
+```c++
+void MCObjectStreamer::EmitInstruction(const MCInst &Inst,
+                                       const MCSubtargetInfo &STI) {
+  getAssembler().getBackend().handleCodePaddingInstructionBegin(Inst);
+  EmitInstructionImpl(Inst, STI);
+  getAssembler().getBackend().handleCodePaddingInstructionEnd(Inst);
+}
+```
+
+```c++
+void MCObjectStreamer::EmitInstructionImpl(const MCInst &Inst,
+                                           const MCSubtargetInfo &STI) {
+  MCStreamer::EmitInstruction(Inst, STI);
+
+  MCSection *Sec = getCurrentSectionOnly();
+  Sec->setHasInstructions(true);
+
+  // Now that a machine instruction has been assembled into this section, make
+  // a line entry for any .loc directive that has been seen.
+  MCDwarfLineEntry::Make(this, getCurrentSectionOnly());
+
+  // If this instruction doesn't need relaxation, just emit it as data.
+  MCAssembler &Assembler = getAssembler();
+  if (!Assembler.getBackend().mayNeedRelaxation(Inst, STI)) {
+    EmitInstToData(Inst, STI);
+    return;
+  }
+
+  // Otherwise, relax and emit it as data if either:
+  // - The RelaxAll flag was passed
+  // - Bundling is enabled and this instruction is inside a bundle-locked
+  //   group. We want to emit all such instructions into the same data
+  //   fragment.
+  if (Assembler.getRelaxAll() ||
+      (Assembler.isBundlingEnabled() && Sec->isBundleLocked())) {
+    MCInst Relaxed;
+    getAssembler().getBackend().relaxInstruction(Inst, STI, Relaxed);
+    while (getAssembler().getBackend().mayNeedRelaxation(Relaxed, STI))
+      getAssembler().getBackend().relaxInstruction(Relaxed, STI, Relaxed);
+    EmitInstToData(Relaxed, STI);
+    return;
+  }
+
+  // Otherwise emit to a separate fragment.
+  EmitInstToFragment(Inst, STI);
+}
+```
+
+```c++
+void MCStreamer::EmitInstruction(const MCInst &Inst, const MCSubtargetInfo &) {
+  // Scan for values.
+  for (unsigned i = Inst.getNumOperands(); i--;)
+    if (Inst.getOperand(i).isExpr())
+      visitUsedExpr(*Inst.getOperand(i).getExpr());
+}
+```
+
+```c++
+void MCELFStreamer::EmitInstToData(const MCInst &Inst,
+                                   const MCSubtargetInfo &STI) {
+  ...
+  Assembler.getEmitter().encodeInstruction(Inst, VecOS, Fixups, STI);
+
+  for (unsigned i = 0, e = Fixups.size(); i != e; ++i)
+    fixSymbolsInTLSFixups(Fixups[i].getValue());
+
+  if (Assembler.isBundlingEnabled()) {
+    ...
+  }
+
+  // Add the fixups and data.
+  for (unsigned i = 0, e = Fixups.size(); i != e; ++i) {
+    ...
+  }
+```
+
 ```c++
 void MCELFStreamer::FinishImpl() {
   // Ensure the last section gets aligned if necessary.
@@ -150,4 +231,111 @@ void MCObjectStreamer::FinishImpl() {
   getAssembler().Finish();
 }
 ```
+
+```c++
+class MCObjectStreamer : public MCStreamer {
+  ...
+  /// If any labels have been emitted but not assigned fragments, ensure that
+  /// they get assigned, either to F if possible or to a new data fragment.
+  /// Optionally, it is also possible to provide an offset \p FOffset, which
+  /// will be used as a symbol offset within the fragment.
+  void flushPendingLabels(MCFragment *F, uint64_t FOffset = 0);
+
+  /// Create a dummy fragment to assign any pending labels.
+  void flushPendingLabels() { flushPendingLabels(nullptr); }
+```
+
+```c++
+void MCObjectStreamer::flushPendingLabels(MCFragment *F, uint64_t FOffset) {
+  ...
+  for (MCSymbol *Sym : PendingLabels) {
+    Sym->setFragment(F);
+    Sym->setOffset(FOffset);
+  }
+  PendingLabels.clear();
+}
+```
+
+```c++
+// When fixup's offset is a forward declared label, e.g.:
+//
+//   .reloc 1f, R_MIPS_JALR, foo
+// 1: nop
+//
+// postpone adding it to Fixups vector until the label is defined and its offset
+// is known.
+void MCObjectStreamer::resolvePendingFixups() {
+  for (PendingMCFixup &PendingFixup : PendingFixups) {
+    if (!PendingFixup.Sym || PendingFixup.Sym->isUndefined ()) {
+      getContext().reportError(PendingFixup.Fixup.getLoc(),
+                               "unresolved relocation offset");
+      continue;
+    }
+    flushPendingLabels(PendingFixup.DF, PendingFixup.DF->getContents().size());
+    PendingFixup.Fixup.setOffset(PendingFixup.Sym->getOffset());
+    PendingFixup.DF->getFixups().push_back(PendingFixup.Fixup);
+  }
+  PendingFixups.clear();
+}
+```
+
+```c++
+void MCAssembler::Finish() {
+  // Create the layout object.
+  MCAsmLayout Layout(*this);
+  layout(Layout);
+
+  // Write the object file.
+  stats::ObjectBytes += getWriter().writeObject(*this, Layout);
+}
+```
+
+```c++
+void MCAssembler::layout(MCAsmLayout &Layout) {
+  ...
+  // Finalize the layout, including fragment lowering.
+  finishLayout(Layout);
+
+  ...
+  // Evaluate and apply the fixups, generating relocation entries as necessary.
+  for (MCSection &Sec : *this) {
+    for (MCFragment &Frag : Sec) {
+      ...
+      for (const MCFixup &Fixup : Fixups) {
+        uint64_t FixedValue;
+        bool IsResolved;
+        MCValue Target;
+        std::tie(Target, FixedValue, IsResolved) =
+            handleFixup(Layout, Frag, Fixup);
+        getBackend().applyFixup(*this, Fixup, Target, Contents, FixedValue,
+                                IsResolved, STI);
+      }
+
+```
+
+```c++
+class PPCAsmBackend : public MCAsmBackend {
+  ...
+  void applyFixup(const MCAssembler &Asm, const MCFixup &Fixup,
+                  const MCValue &Target, MutableArrayRef<char> Data,
+                  uint64_t Value, bool IsResolved,
+                  const MCSubtargetInfo *STI) const override {
+    Value = adjustFixupValue(Fixup.getKind(), Value);
+    if (!Value) return;           // Doesn't change encoding.
+
+    unsigned Offset = Fixup.getOffset();
+    unsigned NumBytes = getFixupKindNumBytes(Fixup.getKind());
+
+    // For each byte of the fragment that the fixup touches, mask in the bits
+    // from the fixup value. The Value has been "split up" into the appropriate
+    // bitfields above.
+    for (unsigned i = 0; i != NumBytes; ++i) {
+      unsigned Idx = Endian == support::little ? i : (NumBytes - 1 - i);
+      Data[Offset + i] |= uint8_t((Value >> (Idx * 8)) & 0xff);
+    }
+  }
+
+```
+
+
 
